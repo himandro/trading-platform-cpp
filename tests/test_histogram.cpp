@@ -31,8 +31,10 @@ TEST_CASE("histogram: percentiles within 1.6% of exact, any magnitude") {
     }
     std::sort(all.begin(), all.end());
     for (double p : {50.0, 90.0, 99.0, 99.9, 99.99}) {
-        const double exact = double(all[static_cast<std::size_t>(p / 100.0 * all.size()) - 1]);
-        const double got = double(h.percentile(p));
-        CHECK(got >= exact * 0.984 && got <= exact * 1.016 + 1);
+        // same rank definition as the histogram: the round(p% * N)-th smallest value
+        const auto rank = static_cast<std::size_t>(p / 100.0 * double(all.size()) + 0.5);
+        const double exact = double(all[rank - 1]);
+        const double got = double(h.percentile(p)); // upper edge of the value's bucket: >= exact, at most 1.6% above
+        CHECK(got >= exact && got <= exact * 1.016 + 1);
     }
 }

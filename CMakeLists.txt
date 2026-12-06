@@ -12,7 +12,8 @@ endif()
 
 # Optimisation flags for low latency. Release builds tune for the CPU they are built on.
 if(MSVC)
-  add_compile_options(/W4 /permissive- /Zc:__cplusplus /EHsc)
+  # C4324: "structure was padded due to alignment specifier" - intended (cache-line alignment)
+  add_compile_options(/W4 /permissive- /Zc:__cplusplus /EHsc /wd4324)
   set(CMAKE_CXX_FLAGS_RELEASE "/O2 /Oi /Ob3 /DNDEBUG /GL /arch:AVX2")
   set(CMAKE_EXE_LINKER_FLAGS_RELEASE "/LTCG /OPT:REF /OPT:ICF")
 else()

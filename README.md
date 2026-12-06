@@ -6,7 +6,7 @@ same wire formats (SBE, FIX 4.4), so the two can talk to each other and be compa
 
 | Phase | Contents | Status |
 |---|---|---|
-| **1. Core + matching engine** | lock-free SPSC ring buffer, id hash map, latency histogram, idle strategies; price-time order book (LIMIT, MARKET, IOC, FOK, POST_ONLY, cancel, modify) | code written; **not yet compiled or tested** (build machine was missing the Windows SDK) |
+| **1. Core + matching engine** | lock-free SPSC ring buffer, id hash map, latency histogram, idle strategies; price-time order book (LIMIT, MARKET, IOC, FOK, POST_ONLY, cancel, modify) | ✅ built with MSVC, 19 tests pass; same results as the Java engine on 10M operations ([PERFORMANCE.md](docs/PERFORMANCE.md)) |
 | 2. Exchange | FIX 4.4 order entry over TCP, L2 market data over UDP (same SBE schema as Java), order-flow bot | planned |
 | 3. Broker | OMS → SOR → FIX gateway; orders come from the Java REST gateway over TCP (SBE frames) | planned |
 
