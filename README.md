@@ -13,36 +13,73 @@ same wire formats (SBE, FIX 4.4), so the two can talk to each other and be compa
 
 ## Build and test
 
-Requirements: a C++20 compiler and CMake 3.20+.
+Requirements: a C++20 compiler and CMake 3.20+. No libraries are downloaded (tests use a small built-in runner,
+`tests/test.hpp`).
 
-**Windows** (Visual Studio 2019 or 2022 with the "Desktop development with C++" workload and a Windows SDK; it
-ships with CMake and Ninja):
+**Windows**: Visual Studio 2019 or 2022 with the *Desktop development with C++* workload **and a Windows SDK**
+(it ships CMake and Ninja). If the build stops with *cannot open file 'kernel32.lib'*, the SDK is missing: add
+"Windows 10/11 SDK" in the Visual Studio Installer, or `winget install Microsoft.WindowsSDK.10.0.22621`.
 ```bat
-scripts\build.cmd            :: release build + all tests
-build\release\bench_engine.exe
-build\release\bench_handoff.exe
-build\release\exchange.exe --idle backoff --bot-rate 1000   :: the exchange (same options as the Java one)
+scripts\build.cmd                    :: release build + all tests (scripts\build.cmd debug for a debug build)
+build\release\unit_tests.exe         :: run the tests again, with a line per test case
+build\release\unit_tests.exe book    :: only test cases whose name contains "book" (also: fix, md, exchange, oms, broker)
+build\release\bench_engine.exe       :: matching engine, same 10M operations as the Java benchmark
+build\release\bench_handoff.exe      :: lock-free ring vs mutex queues
 ```
-The exchange is a drop-in replacement for the Java simulator: start it, then the Java broker
-(`gradlew :broker:app:run`) and console as usual.
-
-**Full C++ core behind the Java REST API** (three terminals):
-```bat
-build\release\exchange.exe --idle yield --bot-rate 500
-build\release\broker.exe --idle yield
-:: in the Java repo: the REST gateway only, connected to the C++ broker on port 9100
-gradlew :broker:app:runRemote --args="--idle yield"
-curl -s -X POST "http://127.0.0.1:8080/orders?wait=exchange" -H "Content-Type: application/json" -d "{\"symbol\":\"INFY\",\"side\":\"BUY\",\"price\":\"1500.25\",\"qty\":100}"
-curl -s http://127.0.0.1:8080/stats
-```
+To edit in Visual Studio or CLion, open the folder: both read `CMakePresets.json`.
 
 **Linux / WSL2** (GCC 11+ or Clang 14+):
 ```sh
 scripts/build.sh
+./build/release/unit_tests
 ./build/release/bench_engine
 ```
 
-No libraries are downloaded: tests use a 60-line built-in runner (`tests/test.hpp`).
+## Run and test with the Java platform
+
+The C++ exchange and broker speak the same protocols as the Java ones, so they mix freely with the Java
+[trading-platform](https://github.com/himandro/trading-platform) (REST gateway, console, feed monitor). Each command
+in its own terminal; stop with Ctrl+C. Java commands run in the Java repo's folder.
+
+**A. C++ exchange + Java broker** (the C++ exchange replaces the Java simulator):
+```bat
+build\release\exchange.exe --idle backoff --bot-rate 500
+```
+```powershell
+.\gradlew :broker:app:run --args="--idle backoff"         # Java broker, REST on 8080
+.\gradlew :exchange:market-data:monitor                   # optional: watch the C++ exchange's feed
+```
+
+**B. Full C++ core behind the Java REST gateway** (C++ exchange + C++ broker):
+```bat
+build\release\exchange.exe --idle yield --bot-rate 500
+build\release\broker.exe --idle yield                     :: order entry on 9100, FIX to the exchange on 9876
+```
+```powershell
+.\gradlew :broker:app:runRemote --args="--idle yield"     # REST on 8080 -> C++ broker on 9100
+```
+
+**Send orders** (both setups), PowerShell:
+```powershell
+'{"symbol":"INFY","side":"BUY","price":"1500.25","qty":100}' | curl.exe -s -X POST "http://127.0.0.1:8080/orders?wait=exchange" -H "Content-Type: application/json" --data-binary "@-"
+curl.exe -s http://127.0.0.1:8080/orders/1                # order state
+curl.exe -s -X DELETE http://127.0.0.1:8080/orders/1      # cancel
+curl.exe -s http://127.0.0.1:8080/stats                   # latency per component, including the C++ OMS/SOR/gateway
+```
+cmd.exe:
+```bat
+curl -s -X POST "http://127.0.0.1:8080/orders?wait=exchange" -H "Content-Type: application/json" -d "{\"symbol\":\"INFY\",\"side\":\"BUY\",\"price\":\"1500.25\",\"qty\":100}"
+```
+The response includes `ackLatencyMicros`, the time spent in each component and hop. Setup A also serves
+`/quotes/INFY` (the Java broker reads the C++ feed); setup B doesn't have market data in the broker yet.
+
+**Options**
+- `exchange.exe`: `--fix-port 9876`, `--idle spin|yield|backoff`, `--bot-rate N` (0 = off), `--no-md`,
+  `--md-incremental host:port`, `--md-snapshot host:port`, `--snapshot-ms 1000`, `--preset b` (a second exchange on
+  9886), `--pin-cpu N`.
+- `broker.exe`: `--order-entry-port 9100`, `--exchange-host/--exchange-port`, `--sender/--target` (FIX CompIDs),
+  `--idle`, `--max-qty`, `--max-notional`, `--max-orders-per-sec`, `--pin-core N`, `--pin-gateway N`.
+- On a 4-core laptop use `yield` or `backoff`: `spin` needs a free core for every spinning thread.
 
 ## Layout
 ```
