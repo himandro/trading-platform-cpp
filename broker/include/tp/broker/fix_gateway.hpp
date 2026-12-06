@@ -7,17 +7,18 @@
 //   exchange -> 35=8 / 35=9 -> GatewayEvent (ring)
 //
 // The order's outbound stamps (SOR in/out, gateway in/out) travel back with its first execution report, so the
-// OMS always has them before computing the latency breakdown (no separate timing message, no race).
+// OMS always has them before computing the latency breakdown (no separate timing message, no race). They wait in a
+// fixed ring indexed by ClOrdID (no allocation); an order unanswered for 65,536 newer orders just loses its stamps.
 
 #include "tp/broker/messages.hpp"
-#include "tp/broker/oms.hpp"
+#include "tp/broker/sor.hpp"
 #include "tp/fix/fix_session.hpp"
 #include "tp/net/net.hpp"
 
 #include <cstdio>
 #include <memory>
 #include <string>
-#include <unordered_map>
+#include <vector>
 
 namespace tp::broker {
 
@@ -70,12 +71,12 @@ public:
                 e.cum_qty = m.get_decimal(fix::tag::CumQty, 0, 0);
                 e.avg_px = m.get_decimal(fix::tag::AvgPx, sbe::PRICE_SCALE, sbe::PRICE_NULL);
                 e.exchange_ns = m.get_long(fix::tag::ExchangeProcessingNanos, 0);
-                if (const auto it = sent_.find(e.cl_ord_id); it != sent_.end()) { // first report: attach the stamps
-                    e.sor_in_ns = it->second.sor_in;
-                    e.sor_out_ns = it->second.sor_out;
-                    e.gw_in_ns = it->second.gw_in;
-                    e.gw_out_ns = it->second.gw_out;
-                    sent_.erase(it);
+                if (Sent& slot = sent_[static_cast<std::size_t>(e.cl_ord_id) & (SENT_SLOTS - 1)]; slot.cl_ord_id == e.cl_ord_id) {
+                    e.sor_in_ns = slot.sor_in; // first report: attach the stamps
+                    e.sor_out_ns = slot.sor_out;
+                    e.gw_in_ns = slot.gw_in;
+                    e.gw_out_ns = slot.gw_out;
+                    slot.cl_ord_id = 0;
                 }
                 break;
             }
@@ -93,9 +94,10 @@ public:
     }
 
 private:
-    struct Stamps {
-        std::int64_t sor_in, sor_out, gw_in, gw_out;
+    struct Sent {
+        std::int64_t cl_ord_id = 0, sor_in = 0, sor_out = 0, gw_in = 0, gw_out = 0;
     };
+    static constexpr std::size_t SENT_SLOTS = 65'536;
 
     int connect_if_needed() {
         if (session_->state() != fix::SessionState::Disconnected) return 0;
@@ -134,7 +136,9 @@ private:
             w.field_char(fix::tag::TimeInForce, static_cast<char>('0' + c.tif));
         }
         session_->send();
-        if (c.kind == ChildOrder::New) sent_[c.cl_ord_id] = {c.sor_in_ns, c.sor_out_ns, gw_in, now_ns()};
+        if (c.kind == ChildOrder::New) {
+            sent_[static_cast<std::size_t>(c.cl_ord_id) & (SENT_SLOTS - 1)] = {c.cl_ord_id, c.sor_in_ns, c.sor_out_ns, gw_in, now_ns()};
+        }
     }
 
     GatewayConfig cfg_;
@@ -142,7 +146,7 @@ private:
     FromGateway& out_;
     net::TcpConnection conn_;
     std::unique_ptr<Session> session_;
-    std::unordered_map<std::int64_t, Stamps> sent_; // orders sent, waiting for their first report
+    std::vector<Sent> sent_ = std::vector<Sent>(SENT_SLOTS); // orders sent, waiting for their first report
     std::int64_t next_connect_ns_ = 0;
 };
 

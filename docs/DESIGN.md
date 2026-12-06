@@ -82,25 +82,47 @@ operation both must have emitted identical events and hold identical levels, and
   as the Java feed, so the Java feed handler, monitor and console read it unchanged.
 - **Sockets** (`tp/net/net.hpp`) are non-blocking: `read()` returns what has arrived and never waits; TCP uses
   `TCP_NODELAY`; multicast goes out on loopback with TTL 1.
+- **Statistics** (`stats.hpp`, `GET /stats`) never slow the matching thread: it counts into plain fields and every
+  100 ms copies them into a `Seqlock<Sample>` (once a second also the engine-latency percentiles). A separate thread
+  (`MiniHttpServer`) turns samples into per-second rates and the same JSON as the Java simulator.
 
 ## 4. The broker (`broker/`)
 
 ```
- Java REST ─TCP/SBE─▶ OrderEntryServer ─▶ Oms ─▶ Sor ──SpscRing<ChildOrder>──▶ FixGateway ─FIX/TCP─▶ exchange
- gateway   ◀──────── OrderUpdate ─────── Oms ◀──────SpscRing<GatewayEvent>─── FixGateway ◀─────────
-           └────────────── core thread ──────────┘                            └ gateway thread ┘
+                       ┌──────────── core thread ─────────────┐        ┌─ gateway thread ─┐
+ Java REST ─TCP/SBE─▶ OrderEntryServer ─▶ Oms ─▶ Sor ─SpscRing A─▶ FixGateway A ─FIX─▶ exchange A
+ gateway   ◀──────── OrderUpdate ─────── Oms ◀─ Sor ◀─SpscRing A── FixGateway A ◀─────
+                                                 Sor ─SpscRing B─▶ FixGateway B ─FIX─▶ exchange B
+                                    ▲         ▲                    └──────────────────┘
+                                    └ QuoteBoard ◀─ market-data thread: FeedHandler A, B ◀─UDP─ feeds A, B
 ```
-- **Two threads, two rings.** The core thread does order entry, OMS and SOR; the gateway thread speaks FIX. They share
-  nothing but two `SpscRing`s of plain structs (`ChildOrder`, `GatewayEvent`): inside one process there's no need for
-  an encoding.
+- **Three threads.** The core thread does order entry, OMS and SOR (all order state has one owner, and OMS → SOR is a
+  function call, not a hand-off); the gateway thread speaks FIX to every venue; the market-data thread reads the
+  feeds. The core and gateway threads share only `SpscRing`s of plain structs (`ChildOrder`, `GatewayEvent`), one
+  pair per venue; the market-data thread shares only the `QuoteBoard`.
 - **Order entry speaks the Java broker's SBE messages** (`NewOrderRequest`, `CancelOrderRequest` in;
   `RequestAccepted`, `RequestRejected`, `OrderUpdate` out), length-prefixed on TCP. The Java side is the unchanged
   REST gateway plus `TcpOmsBridge` (`RemoteBrokerApp`), which moves the same bytes between its rings and the socket.
-- **OMS**: validation, idempotent retries by (account, clientOrderId), risk (max quantity, max notional, orders per
-  second per account), order state, cancels (a cancel gets its own ClOrdID; reports map back to the order).
+- **Market data** (`feed_handler.hpp`, `market_data.hpp`): one `FeedHandler` per venue rebuilds the L2 books from the
+  incremental channel and recovers from gaps with snapshots (buffer, load the snapshot, replay `rptSeq > lastRptSeq`).
+  Levels are sorted vectors, best first: books are shallow and changes cluster at the top.
+- **QuoteBoard** (`quote_board.hpp`): top of book per (venue, symbol), one `Seqlock<Quote>` each. The market-data
+  thread writes; the OMS and SOR read without locks and never see a torn quote. A venue whose feed is silent for 3 s
+  is treated as down.
+- **OMS** (`oms.hpp`): validation, idempotent retries by (account, clientOrderId), risk (max quantity, max notional,
+  **price band** around the reference price = consolidated mid or last trade, orders per second per account), order
+  state. Nothing is allocated per order: orders live in a vector indexed by order id (ids are sequential), and the
+  two string-keyed lookups use `StringKeyMap` (keys copied into a flat open-addressing table, looked up with a
+  `string_view`).
+- **SOR** (`sor.hpp`): the OMS sends it parent orders; it splits them into child orders per venue from the live
+  quotes (marketable part best price first, up to each venue's displayed size; the rest at the best venue or joining
+  the best queue; FOK never split) and turns child reports back into one parent order (cumulative quantity, average
+  price, acknowledged once, done when every child is done; a cancel cancels every open child). Parents and children
+  live in pools reused through free lists, found by id with `IdIndexMap`.
 - **Latency stamps**: every hop's timestamp travels in `OrderUpdate`, so the REST gateway's per-hop breakdown works
   across the two processes (Java's `System.nanoTime` and C++'s `steady_clock` read the same OS clock). The gateway
-  sends an order's outbound stamps back with its first execution report, so they can never arrive late.
+  sends a child's outbound stamps back with its first execution report (kept meanwhile in a fixed ring indexed by
+  ClOrdID), and the parent takes the first answering child's stamps, so they can never arrive late.
 
 ## 5. Measuring
 

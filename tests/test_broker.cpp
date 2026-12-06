@@ -2,6 +2,7 @@
 #include "tp/broker/broker.hpp"
 #include "tp/exchange/exchange.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <string>
@@ -75,9 +76,9 @@ using Strings = std::vector<std::string>;
 
 TEST_CASE("oms: accepts and routes, de-duplicates retries, validates, applies risk limits") {
     auto to_gw = std::make_unique<ToGateway>();
-    Sor sor(*to_gw);
+    Sor sor({to_gw.get()}, nullptr);
     Capture reply;
-    Oms<Capture> oms(RiskLimits{1'000, 1'000'000, 2}, sor, reply);
+    Oms<Capture> oms(RiskLimits{.max_order_qty = 1'000, .max_order_notional = 1'000'000, .max_orders_per_second = 2}, sor, reply);
     const auto send = [&](const std::vector<std::uint8_t>& m) {
         oms.on_new_order(sbe::read_new_order(m.data() + sbe::HEADER, sbe::BLOCK_NEW_ORDER));
     };
@@ -107,7 +108,7 @@ TEST_CASE("oms: accepts and routes, de-duplicates retries, validates, applies ri
 
 TEST_CASE("oms: execution reports become order updates with all latency stamps") {
     auto to_gw = std::make_unique<ToGateway>();
-    Sor sor(*to_gw);
+    Sor sor({to_gw.get()}, nullptr);
     Capture reply;
     Oms<Capture> oms(RiskLimits{}, sor, reply);
     const auto m = new_order(1, "x", "TCS", sbe::SIDE_SELL, 3'500'000'000, 10);
@@ -177,7 +178,8 @@ TEST_CASE("broker end to end: order entry -> broker -> C++ exchange -> back") {
     auto ex = std::make_unique<exchange::Exchange>(xc);
     BrokerConfig bc;
     bc.order_entry_port = 0;
-    bc.gateway.port = ex->fix_port();
+    bc.market_data = false;
+    bc.venues[0].gateway.port = ex->fix_port();
     auto broker = std::make_unique<Broker>(bc);
     EntryClient client(broker->order_entry_port());
 
@@ -215,4 +217,108 @@ TEST_CASE("broker end to end: order entry -> broker -> C++ exchange -> back") {
     CHECK(exch > 0 && exch < gw_recv - gw_out);         // the exchange's time fits inside the round trip
     // avg price of the fill: 1500.25
     CHECK_EQ(sbe::get<std::int64_t>(client.replies[4].data() + sbe::HEADER, 40), 1'500'250'000);
+}
+
+TEST_CASE("oms: price band and reference price from the quote board") {
+    auto to_gw = std::make_unique<ToGateway>();
+    QuoteBoard board({"A"}, 3'000);
+    Sor sor({to_gw.get()}, &board);
+    Capture reply;
+    Oms<Capture> oms(RiskLimits{.price_band_bps = 1'000}, sor, reply, &board); // 10%
+    const auto send = [&](const std::vector<std::uint8_t>& m) {
+        oms.on_new_order(sbe::read_new_order(m.data() + sbe::HEADER, sbe::BLOCK_NEW_ORDER));
+    };
+    send(new_order(1, "a", "INFY", sbe::SIDE_BUY, 1'500'000'000, 10)); // no price for INFY yet
+    CHECK((reply.take() == Strings{"REJ:1:6"}));                        // NO_REFERENCE_PRICE
+
+    Quote q; // INFY 1499.00 / 1501.00 -> reference 1500.00, band 150.00
+    q.bid = 1'499'000'000;
+    q.bid_qty = 10;
+    q.ask = 1'501'000'000;
+    q.ask_qty = 10;
+    q.live = true;
+    board.update(0, board.register_symbol("INFY"), q);
+    board.touch_venue(0, now_ns());
+    send(new_order(2, "b", "INFY", sbe::SIDE_BUY, 1'640'000'000, 10)); // 1640 is within 1500 +- 150
+    send(new_order(3, "c", "INFY", sbe::SIDE_BUY, 1'660'000'000, 10)); // 1660 is not
+    send(new_order(4, "d", "INFY", sbe::SIDE_SELL, 1'340'000'000, 10)); // 1340 is not
+    send(new_order(5, "e", "INFY", sbe::SIDE_SELL, 0, 10, sbe::TYPE_MARKET)); // market orders: no band, price exists
+    CHECK((reply.take() == Strings{"ACC:2:1", "REJ:3:5", "REJ:4:5", "ACC:5:2"}));
+    CHECK_EQ(oms.risk_rejects(), 3);
+
+    board.touch_venue(0, now_ns() - 10'000'000'000); // the feed went silent: no reference price any more
+    send(new_order(6, "f", "INFY", sbe::SIDE_BUY, 1'500'000'000, 10));
+    CHECK((reply.take() == Strings{"REJ:6:6"}));
+}
+
+// Two C++ exchanges, one broker, smart routing: a buy takes the cheaper venue first, then the other one.
+TEST_CASE("broker end to end: two venues, an order split by the SOR, fills aggregated") {
+    exchange::ExchangeConfig xa, xb;
+    xa.fix_port = xb.fix_port = 0;
+    xa.market_data = xb.market_data = std::nullopt;
+    xb.session.sender_comp_id = "EXCHB";
+    auto ex_a = std::make_unique<exchange::Exchange>(xa);
+    auto ex_b = std::make_unique<exchange::Exchange>(xb);
+    BrokerConfig bc;
+    bc.order_entry_port = 0;
+    bc.venues = {venue_a(), venue_b()};
+    bc.venues[0].gateway.port = ex_a->fix_port();
+    bc.venues[1].gateway.port = ex_b->fix_port();
+    bc.venues[0].feed = bc.venues[1].feed = std::nullopt; // quotes are set by the test
+    auto broker = std::make_unique<Broker>(bc);
+    EntryClient client(broker->order_entry_port());
+    QuoteBoard& board = *broker->quotes();
+    const int infy = board.register_symbol("INFY");
+    const auto quote = [&](int venue, std::int64_t bid, std::int64_t ask, std::int64_t qty) {
+        Quote q;
+        q.bid = bid;
+        q.ask = ask;
+        q.bid_qty = q.ask_qty = qty;
+        q.live = true;
+        board.update(venue, infy, q);
+        board.touch_venue(venue, now_ns());
+    };
+    const auto run_until = [&](auto cond) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < end) {
+            ex_a->do_work();
+            ex_b->do_work();
+            broker->gateway_work();
+            broker->core_work();
+            client.poll();
+            if (cond()) return true;
+        }
+        return false;
+    };
+    CHECK(run_until([&] { return broker->all_exchanges_connected() && broker->client_connected(); }));
+
+    // seed: a passive sell rests on each venue (it joins the venue with the lowest ask)
+    quote(0, 1'499'000'000, 1'499'500'000, 10);
+    quote(1, 1'498'000'000, 1'501'000'000, 10);
+    client.send(new_order(1, "s1", "INFY", sbe::SIDE_SELL, 1'500'000'000, 100)); // -> A
+    CHECK(run_until([&] { return client.replies.size() >= 2; }));
+    quote(1, 1'498'000'000, 1'499'000'000, 10);
+    client.send(new_order(2, "s2", "INFY", sbe::SIDE_SELL, 1'500'100'000, 100)); // -> B
+    CHECK(run_until([&] { return client.replies.size() >= 4; }));
+    CHECK_EQ(broker->sor().venue_stats(0).child_orders, 1);
+    CHECK_EQ(broker->sor().venue_stats(1).child_orders, 1);
+
+    // the venues now show A 1500.00 x 100 and B 1500.10 x 100; buy 150 up to 1500.10: 100 on A, 50 on B
+    quote(0, 1'499'000'000, 1'500'000'000, 100);
+    quote(1, 1'498'000'000, 1'500'100'000, 100);
+    client.send(new_order(3, "b1", "INFY", sbe::SIDE_BUY, 1'500'100'000, 150));
+    CHECK(run_until([&] {
+        for (const auto& t : client.texts()) if (t == "UPD:3:F:2:150:0") return true;
+        return false;
+    }));
+    CHECK_EQ(broker->sor().split_orders(), 1);
+    CHECK_EQ(broker->sor().venue_stats(0).filled_qty, 200); // both sides of the A trade went through this broker
+    CHECK_EQ(broker->sor().venue_stats(1).filled_qty, 100);
+    // order 3's final update: average price (1500.00 * 100 + 1500.10 * 50) / 150
+    for (const auto& r : client.replies) {
+        if (describe(r.data()) == "UPD:3:F:2:150:0") CHECK_EQ(sbe::get<std::int64_t>(r.data() + sbe::HEADER, 40), 1'500'033'333);
+    }
+    const auto texts = client.texts();
+    CHECK(std::find(texts.begin(), texts.end(), "UPD:1:F:2:100:0") != texts.end()); // s1 filled on A
+    CHECK(std::find(texts.begin(), texts.end(), "UPD:2:F:1:50:50") != texts.end()); // s2 half filled on B
 }

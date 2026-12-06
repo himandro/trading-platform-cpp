@@ -6,6 +6,7 @@
 //   * Matching: one OrderBook per instrument (INFY, TCS, RELIANCE; tick 0.01).
 //   * Market data: L2 feed over UDP (incremental + snapshot channels), one packet per incoming order.
 //   * Synthetic order flow from OrderFlowBot.
+//   * GET /stats on a small HTTP port (its own thread) for the ops console, like the Java simulator.
 //
 // Everything runs on ONE thread: do_work() accepts a connection when none is active, polls the FIX session,
 // runs the bot and sends snapshots and heartbeats. The order-book hot path is the C++ engine; the FIX
@@ -14,6 +15,7 @@
 #include "tp/engine/order_book.hpp"
 #include "tp/exchange/instruments.hpp"
 #include "tp/exchange/order_flow_bot.hpp"
+#include "tp/exchange/stats.hpp"
 #include "tp/fix/fix_session.hpp"
 #include "tp/md/md_publisher.hpp"
 #include "tp/net/net.hpp"
@@ -43,6 +45,7 @@ struct ExchangeConfig {
     std::optional<MarketDataConfig> market_data = MarketDataConfig{}; // nullopt = no feed
     double bot_actions_per_second = 0;
     std::uint64_t bot_seed = 7;
+    std::optional<std::uint16_t> stats_port;          // GET /stats for the ops console; nullopt = off, 0 = any port
 };
 
 class Exchange {
@@ -72,6 +75,13 @@ public:
             bot_.add(inst->book.get(), spec.reference_price);
             instruments_.push_back(std::move(inst));
         }
+        if (cfg_.stats_port) {
+            std::vector<std::string> symbols;
+            for (const auto& spec : cfg_.instruments) symbols.push_back(spec.symbol);
+            stats_ = std::make_unique<ExchangeStats>(*cfg_.stats_port, symbols,
+                std::vector<std::string>{"DISCONNECTED", "AWAITING_LOGON", "LOGON_SENT", "ACTIVE", "LOGOUT_SENT"},
+                cfg_.bot_actions_per_second);
+        }
     }
 
     Exchange(const Exchange&) = delete;
@@ -92,6 +102,7 @@ public:
             }
             if (md_->heartbeat_if_idle(now)) ++work;
         }
+        if (stats_ && stats_->sample_due(now)) sample_stats(now);
         return work;
     }
 
@@ -99,6 +110,9 @@ public:
     const Session& session() const { return session_; }
     std::int64_t bot_actions() const { return bot_.actions(); }
     std::int64_t orders_in() const { return orders_in_; }
+    std::int64_t trades() const { return trades_; }
+    // The /stats port, or 0 if statistics are off.
+    std::uint16_t stats_port() const { return stats_ ? stats_->port() : 0; }
 
     // The book of a symbol, for inspection from the exchange thread (or after stopping). nullptr if unknown.
     const Book* book(std::string_view symbol) const {
@@ -116,6 +130,8 @@ public:
 
     void on_app_message(Session& s, const fix::FixReader& m) {
         inbound_ns_ = s.last_received_ns();
+        ++fix_messages_;
+        const std::int64_t start = now_ns();
         switch (m.msg_type()) {
             case 'D': on_new_order(m); break;
             case 'F': on_cancel(m); break;
@@ -123,6 +139,7 @@ public:
             default: break; // unsupported: ignored
         }
         flush_md(); // everything this order caused goes out in one packet
+        if (stats_) stats_->record_engine_ns(now_ns() - start); // book, matching, reports and market data
     }
 
 private:
@@ -292,6 +309,7 @@ private:
             .field(fix::tag::ExchangeProcessingNanos, now_ns() - inbound_ns_);
         if (!text.empty()) w.field(fix::tag::Text, text);
         session_.send();
+        ++fix_messages_;
     }
 
     void cancel_reject(std::int64_t cl, std::int64_t orig, const SimOrder* o, char response_to) {
@@ -305,6 +323,7 @@ private:
             .field_char(fix::tag::CxlRejResponseTo, response_to)
             .field(fix::tag::CxlRejReason, o ? 0 : 1); // 1 = unknown order, 0 = too late
         session_.send();
+        ++fix_messages_;
     }
 
     // ---- market data
@@ -323,6 +342,24 @@ private:
 
     static std::uint64_t epoch_ns() { return md::epoch_nanos(); }
 
+    // Every 100 ms: copy the counters for the stats thread (no formatting, no locks on this thread).
+    void sample_stats(std::int64_t now) {
+        ExchangeStats::Sample s;
+        s.orders_in = orders_in_;
+        s.fix_messages = fix_messages_;
+        s.trades = trades_;
+        s.cancels = cancels_;
+        s.rejects = rejects_;
+        s.md_packets = md_ ? static_cast<std::int64_t>(md_->packets_sent()) : 0;
+        s.md_dropped = inc_sink_ ? static_cast<std::int64_t>(inc_sink_->sender.dropped() + snap_sink_->sender.dropped()) : 0;
+        s.bot_actions = bot_.actions();
+        for (std::size_t i = 0; i < instruments_.size() && i < ExchangeStats::MAX_SYMBOLS; ++i) {
+            s.resting[i] = static_cast<std::int32_t>(instruments_[i]->book->resting_orders());
+        }
+        s.session_state = static_cast<std::int32_t>(session_.state());
+        stats_->publish(s, now);
+    }
+
     ExchangeConfig cfg_;
     net::TcpListener listener_;
     net::TcpConnection connection_;
@@ -335,6 +372,8 @@ private:
     OrderFlowBot<Book> bot_;
     std::int64_t next_exchange_id_ = 1, next_exec_id_ = 1, next_trade_id_ = 1, orders_in_ = 0;
     std::int64_t inbound_ns_ = 0, snapshot_interval_ns_ = 0, next_snapshot_ns_ = 0;
+    std::int64_t fix_messages_ = 0, trades_ = 0, cancels_ = 0, rejects_ = 0;
+    std::unique_ptr<ExchangeStats> stats_; // last: its thread starts after everything else exists
 };
 
 // ---- BookEvents (needs the complete Exchange)
@@ -353,6 +392,7 @@ inline void Exchange::BookEvents::on_trade(std::int64_t taker, std::int64_t make
                        taker_side == engine::Side::Buy ? md::AggressorSide::Buy : md::AggressorSide::Sell,
                        static_cast<std::uint64_t>(ex->next_trade_id_++), epoch_ns());
     }
+    ++ex->trades_;
     ex->fill(ex->find(maker), price, qty, maker_left);
     ex->fill(ex->find(taker), price, qty, taker_left);
 }
@@ -375,6 +415,7 @@ inline const char* reject_text(engine::RejectReason r) {
 }
 
 inline void Exchange::BookEvents::on_rejected(std::int64_t id, engine::RejectReason reason) {
+    ++ex->rejects_;
     SimOrder* o = ex->find(id);
     if (!o) return;
     o->done = true;
@@ -383,6 +424,7 @@ inline void Exchange::BookEvents::on_rejected(std::int64_t id, engine::RejectRea
 }
 
 inline void Exchange::BookEvents::on_cancelled(std::int64_t id, std::int64_t, engine::CancelReason reason) {
+    ++ex->cancels_;
     SimOrder* o = ex->find(id);
     if (!o) return;
     o->done = true;

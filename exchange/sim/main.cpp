@@ -9,6 +9,7 @@
 //   --bot-seed 7
 //   --preset b               a second exchange: FIX 9886, CompID EXCHB, feed 239.100.2.1:30011 / 239.100.2.2:30012,
 //                            prices +5 ticks, bot seed 11
+//   --stats-port 9877        GET /stats for the ops console (-1 = off); preset b uses 9887
 //   --pin-cpu N              pin the exchange thread to logical CPU N
 
 #include "tp/exchange/exchange.hpp"
@@ -49,7 +50,7 @@ int main(int argc, char** argv) {
     MarketDataConfig md;
     std::string idle = "spin";
     std::int64_t price_offset = 0;
-    int pin = -1;
+    int pin = -1, stats_port = 9877;
     bool feed = true;
     try {
         for (int i = 1; i < argc; ++i) {
@@ -70,6 +71,7 @@ int main(int argc, char** argv) {
             else if (a == "--price-offset") price_offset = std::stoll(next());
             else if (a == "--bot-seed") cfg.bot_seed = std::stoull(next());
             else if (a == "--pin-cpu") pin = std::stoi(next());
+            else if (a == "--stats-port") stats_port = std::stoi(next());
             else if (a == "--preset") {
                 if (next() != "b") throw std::invalid_argument("unknown preset");
                 cfg.fix_port = 9886;
@@ -80,6 +82,7 @@ int main(int argc, char** argv) {
                 md.snapshot_port = 30012;
                 price_offset = 5;
                 cfg.bot_seed = 11;
+                stats_port = 9887;
             } else {
                 throw std::invalid_argument("unknown option " + a);
             }
@@ -90,6 +93,7 @@ int main(int argc, char** argv) {
     }
     cfg.instruments = default_instruments(price_offset);
     cfg.market_data = feed ? std::optional<MarketDataConfig>(md) : std::nullopt;
+    if (stats_port >= 0) cfg.stats_port = static_cast<std::uint16_t>(stats_port);
 
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
@@ -105,6 +109,7 @@ int main(int argc, char** argv) {
     } else {
         std::printf("[exchange] market data: off\n");
     }
+    if (ex->stats_port()) std::printf("[exchange] stats: http://127.0.0.1:%u/stats\n", ex->stats_port());
     std::printf("[exchange] order-flow bot: %s\n", cfg.bot_actions_per_second > 0
                                                        ? (std::to_string(static_cast<int>(cfg.bot_actions_per_second)) + " actions/s").c_str()
                                                        : "off");

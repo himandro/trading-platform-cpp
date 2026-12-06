@@ -1,58 +1,47 @@
 #pragma once
-// Oms + Sor: the broker's core thread. A port of the Java OmsAgent and SorAgent (single venue).
+// Oms: the broker's order management system, on the core thread together with the Sor. A port of the Java OmsAgent.
 //
-// OMS: validates client requests, de-duplicates retries by (account, clientOrderId), applies pre-trade risk
-//      (max quantity, max notional, order rate per account), owns every order's state, and turns the exchange's
-//      execution reports into OrderUpdates for the REST gateway.
-// SOR: one venue, so every order goes unchanged to the FIX gateway; it stamps its in/out times for the latency
-//      breakdown. This is where venue selection goes (phase 4).
+//   client request ──▶ Oms: validate, de-duplicate retries, pre-trade risk ──▶ Sor (parent order / cancel)
+//   Sor parent events ──▶ Oms: order state ──▶ OrderUpdate to the client (the Java REST gateway)
 //
-// Everything here runs on one thread. Order state lives in std::unordered_map: allocation per *order*, never per
-// message; simple and clear (the matching-engine style pools would be the next step).
+// Pre-trade risk, in order: field validation, idempotency by (account, clientOrderId), max quantity, max notional,
+// price band against the live reference price (QuoteBoard, when market data is configured), and an order-rate
+// limit per account.
+//
+// Memory, nothing allocated per order until the pre-sized tables (65,536 orders by default) have to grow:
+//   * orders live in a vector indexed by order id (ids are sequential), reserved up front;
+//   * (account|clientOrderId) -> order id and account -> rate window are StringKeyMaps (flat arrays, no strings);
+//   * replies are encoded into stack buffers.
 
 #include "tp/broker/messages.hpp"
 #include "tp/broker/order_entry_messages.hpp"
+#include "tp/broker/quote_board.hpp"
+#include "tp/broker/sor.hpp"
 #include "tp/clock.hpp"
-#include "tp/spsc_ring.hpp"
+#include "tp/string_key_map.hpp"
 
-#include <string>
-#include <unordered_map>
+#include <cstdlib>
+#include <vector>
 
 namespace tp::broker {
-
-using ToGateway = SpscRing<ChildOrder, 4096>;
-using FromGateway = SpscRing<GatewayEvent, 4096>;
 
 struct RiskLimits {
     std::int64_t max_order_qty = 1'000'000;
     std::int64_t max_order_notional = 100'000'000; // price * qty, in currency units
-    int max_orders_per_second = 0;                 // per account, 0 = off
-};
-
-class Sor {
-public:
-    explicit Sor(ToGateway& out) : out_(out) {}
-
-    void route(ChildOrder c) {
-        c.sor_in_ns = now_ns();
-        // (venue selection and order splitting would go here)
-        c.sor_out_ns = now_ns();
-        out_.push(c); // spins if the gateway is 4,096 orders behind (back-pressure)
-        ++routed_;
-    }
-
-    std::int64_t routed() const { return routed_; }
-
-private:
-    ToGateway& out_;
-    std::int64_t routed_ = 0;
+    int price_band_bps = 1'000;                    // max distance of a limit price from the reference price; 0 = off
+    bool require_reference_price = true;           // with market data: reject when no venue has a live price
+    int max_orders_per_second = 1'000;             // per account, 0 = off
 };
 
 // Reply: anything with bool send(const std::uint8_t* msg, int len) (the order-entry connection, or a test capture)
 template <typename Reply>
 class Oms {
 public:
-    Oms(RiskLimits limits, Sor& sor, Reply& reply) : limits_(limits), sor_(sor), reply_(reply) {}
+    // quotes: live top of book for price bands, or nullptr without market data (no price checks).
+    Oms(RiskLimits limits, Sor& sor, Reply& reply, const QuoteBoard* quotes = nullptr, std::size_t expected_orders = 65'536)
+        : limits_(limits), sor_(sor), reply_(reply), quotes_(quotes), by_client_key_(expected_orders), rate_windows_(256) {
+        orders_.reserve(expected_orders);
+    }
 
     // ---- client requests
 
@@ -67,19 +56,24 @@ public:
             return reject(r.request_id, sbe::RejectReason::InvalidOrder);
         }
         // idempotency: (account, clientOrderId) identifies a client order across retries
-        std::string key;
-        key.reserve(r.account.size() + 1 + r.client_order_id.size());
-        key.append(r.account).append(1, '|').append(r.client_order_id);
-        if (const auto it = by_client_key_.find(key); it != by_client_key_.end()) return accept(r.request_id, it->second, true);
+        char key_buf[12 + 1 + 24];
+        const std::size_t key_len = r.account.size() + 1 + r.client_order_id.size();
+        std::memcpy(key_buf, r.account.data(), r.account.size());
+        key_buf[r.account.size()] = '|';
+        std::memcpy(key_buf + r.account.size() + 1, r.client_order_id.data(), r.client_order_id.size());
+        const std::string_view key(key_buf, key_len);
+        if (const std::int64_t* existing = by_client_key_.find(key)) return accept(r.request_id, *existing, true);
 
         const auto qty = static_cast<std::int64_t>(r.qty);
         if (qty > limits_.max_order_qty || (limit && exceeds_notional(r.price, qty))) {
-            return reject(r.request_id, sbe::RejectReason::RiskLimit);
+            return risk_reject(r.request_id, sbe::RejectReason::RiskLimit);
         }
-        if (over_rate_limit(r.account, now)) return reject(r.request_id, sbe::RejectReason::RateLimit);
+        if (const auto why = check_price(r.symbol, limit, r.price, now); why != sbe::RejectReason{}) return risk_reject(r.request_id, why);
+        if (over_rate_limit(r.account, now)) return risk_reject(r.request_id, sbe::RejectReason::RateLimit);
 
-        Order& o = orders_[next_id_];
-        o.id = next_id_++;
+        const std::int64_t id = static_cast<std::int64_t>(orders_.size()) + 1; // ids are sequential: index = id - 1
+        Order& o = orders_.emplace_back();
+        o.id = id;
         o.side = r.side;
         o.price = limit ? r.price : sbe::PRICE_NULL;
         o.qty = qty;
@@ -89,49 +83,40 @@ public:
         o.origin_ns = r.origin_nanos;
         o.rest_out_ns = r.rest_out_nanos;
         o.oms_request_ns = now;
-        by_client_key_.emplace(std::move(key), o.id);
+        bool inserted;
+        by_client_key_.get_or_insert(key, inserted) = id;
 
-        ChildOrder c; // route first (the latency-critical path), then acknowledge the client
-        c.kind = ChildOrder::New;
-        c.cl_ord_id = o.id;
-        c.side = r.side;
-        c.ord_type = r.ord_type;
-        c.tif = r.tif;
-        c.price = o.price;
-        c.qty = qty;
-        copy_chars(c.symbol, r.symbol);
-        copy_chars(c.account, r.account);
-        o.oms_route_ns = now_ns(); // stamped before the hand-off: the SOR runs inside route() on this thread
-        sor_.route(c);
-        accept(r.request_id, o.id, false);
+        ChildOrder p; // route first (the latency-critical path), then acknowledge the client
+        p.kind = ChildOrder::New;
+        p.cl_ord_id = id;
+        p.side = r.side;
+        p.ord_type = r.ord_type;
+        p.tif = r.tif;
+        p.price = o.price;
+        p.qty = qty;
+        copy_chars(p.symbol, r.symbol);
+        copy_chars(p.account, r.account);
+        o.oms_route_ns = now_ns(); // stamped before the hand-off: the SOR runs inside new_order() on this thread
+        sor_.new_order(p);
+        accept(r.request_id, id, false);
     }
 
     void on_cancel(std::uint64_t request_id, std::uint64_t order_id) {
-        const auto it = orders_.find(static_cast<std::int64_t>(order_id));
-        if (it == orders_.end() || terminal(it->second.status)) return reject(request_id, sbe::RejectReason::UnknownOrder);
-        Order& o = it->second;
-        const std::int64_t cancel_id = next_id_++; // same id space as orders, so ClOrdIDs never collide
-        cancel_ids_[cancel_id] = o.id;
-        ChildOrder c;
-        c.kind = ChildOrder::Cancel;
-        c.cl_ord_id = cancel_id;
-        c.orig_cl_ord_id = o.id;
-        c.side = o.side;
-        c.qty = o.qty;
-        std::memcpy(c.symbol, o.symbol, sizeof c.symbol);
-        sor_.route(c);
-        accept(request_id, static_cast<std::uint64_t>(o.id), false);
+        Order* o = find(static_cast<std::int64_t>(order_id));
+        if (!o || terminal(o->status)) return reject(request_id, sbe::RejectReason::UnknownOrder);
+        sor_.cancel(o->id); // cancels every open child at its venue
+        accept(request_id, o->id, false);
     }
 
-    // ---- exchange events (from the gateway thread)
+    // ---- parent events from the SOR
 
     void on_gateway_event(const GatewayEvent& e) {
         const std::int64_t in_ns = now_ns();
         Order* o = find(e.cl_ord_id);
-        if (!o) return; // not ours (or a cancel reject for something unknown)
+        if (!o) return;
         switch (e.kind) {
             case GatewayEvent::ExecutionReport:
-                if (e.gw_in_ns != 0 && o->gw_in_ns == 0) { // the order's outbound stamps, sent with its first report
+                if (e.gw_in_ns != 0 && o->gw_in_ns == 0) { // the outbound stamps, sent with the first report
                     o->sor_in_ns = e.sor_in_ns;
                     o->sor_out_ns = e.sor_out_ns;
                     o->gw_in_ns = e.gw_in_ns;
@@ -143,17 +128,18 @@ public:
                 if (e.avg_px != sbe::PRICE_NULL) o->avg_px = e.avg_px;
                 publish(*o, e.exec_type, e.last_qty, e.last_px, e.recv_ns, e.publish_ns, e.exchange_ns, in_ns);
                 break;
-            case GatewayEvent::NotSent: // the gateway couldn't send it (not logged on)
+            case GatewayEvent::NotSent: // no venue could take it (gateways not logged on)
                 o->status = sbe::STATUS_REJECTED;
                 o->leaves = 0;
                 publish(*o, sbe::STATUS_REJECTED, 0, 0, in_ns, 0, 0, in_ns);
                 break;
             case GatewayEvent::CancelReject:
-                break; // the order keeps its state; its own fill/cancel report arrives anyway
+                break;
         }
     }
 
     std::size_t order_count() const { return orders_.size(); }
+    std::int64_t risk_rejects() const { return risk_rejects_; }
 
 private:
     struct Order {
@@ -165,17 +151,17 @@ private:
         std::int64_t sor_in_ns = 0, sor_out_ns = 0, gw_in_ns = 0, gw_out_ns = 0;
     };
 
+    struct RateWindow {
+        std::int64_t start = 0;
+        int count = 0;
+    };
+
     static bool terminal(char s) {
         return s == sbe::STATUS_FILLED || s == sbe::STATUS_CANCELED || s == sbe::STATUS_REJECTED;
     }
 
-    Order* find(std::int64_t cl_ord_id) {
-        auto it = orders_.find(cl_ord_id);
-        if (it != orders_.end()) return &it->second;
-        const auto c = cancel_ids_.find(cl_ord_id); // reports for a cancel carry the cancel's ClOrdID
-        if (c == cancel_ids_.end()) return nullptr;
-        it = orders_.find(c->second);
-        return it == orders_.end() ? nullptr : &it->second;
+    Order* find(std::int64_t id) {
+        return id >= 1 && id <= static_cast<std::int64_t>(orders_.size()) ? &orders_[static_cast<std::size_t>(id - 1)] : nullptr;
     }
 
     // price * qty / 10^6 > max notional, without overflowing
@@ -184,14 +170,34 @@ private:
         return price * qty / 1'000'000 > limits_.max_order_notional;
     }
 
+    // Price band against the reference price (consolidated mid, else last trade). RejectReason{} = passed.
+    sbe::RejectReason check_price(std::string_view symbol, bool limit, std::int64_t price, std::int64_t now) const {
+        if (!quotes_) return {};
+        const std::int64_t ref = quotes_->reference_price(quotes_->symbol_index(symbol), now);
+        if (ref == NO_PRICE || ref <= 0) {
+            return limits_.require_reference_price || !limit ? sbe::RejectReason::NoReferencePrice : sbe::RejectReason{};
+        }
+        if (!limit || limits_.price_band_bps <= 0) return {};
+        const std::int64_t band = ref > INT64_MAX / limits_.price_band_bps ? INT64_MAX : ref * limits_.price_band_bps / 10'000;
+        const std::int64_t distance = price > ref ? price - ref : ref - price;
+        return distance > band ? sbe::RejectReason::PriceBand : sbe::RejectReason{};
+    }
+
+    // At most max_orders_per_second new orders per account in each 1-second window.
     bool over_rate_limit(std::string_view account, std::int64_t now) {
         if (limits_.max_orders_per_second <= 0) return false;
-        auto& w = rate_windows_[std::string(account)];
-        if (now - w.start >= 1'000'000'000) {
+        bool inserted;
+        RateWindow& w = rate_windows_.get_or_insert(account, inserted);
+        if (inserted || now - w.start >= 1'000'000'000) {
             w.start = now;
             w.count = 0;
         }
         return ++w.count > limits_.max_orders_per_second;
+    }
+
+    void risk_reject(std::uint64_t request_id, sbe::RejectReason why) {
+        ++risk_rejects_;
+        reject(request_id, why);
     }
 
     void accept(std::uint64_t request_id, std::int64_t order_id, bool duplicate) {
@@ -232,19 +238,14 @@ private:
         reply_.send(buf, sbe::write_update(buf, u));
     }
 
-    struct RateWindow {
-        std::int64_t start = 0;
-        int count = 0;
-    };
-
     RiskLimits limits_;
     Sor& sor_;
     Reply& reply_;
-    std::unordered_map<std::int64_t, Order> orders_;
-    std::unordered_map<std::string, std::int64_t> by_client_key_;
-    std::unordered_map<std::int64_t, std::int64_t> cancel_ids_; // cancel ClOrdID -> order id
-    std::unordered_map<std::string, RateWindow> rate_windows_;
-    std::int64_t next_id_ = 1;
+    const QuoteBoard* quotes_;
+    std::vector<Order> orders_;                           // orders_[id - 1]
+    StringKeyMap<std::int64_t> by_client_key_;            // "account|clientOrderId" -> order id
+    StringKeyMap<RateWindow, 12> rate_windows_;           // account -> window
+    std::int64_t risk_rejects_ = 0;
 };
 
 } // namespace tp::broker

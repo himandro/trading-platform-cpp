@@ -43,7 +43,7 @@ target_link_libraries(tp_exchange INTERFACE tp_engine tp_md)
 
 add_library(tp_broker INTERFACE)
 target_include_directories(tp_broker INTERFACE broker/include)
-target_link_libraries(tp_broker INTERFACE tp_common)
+target_link_libraries(tp_broker INTERFACE tp_common tp_md) # tp_md: the feed's wire format
 
 # ---- the exchange and the broker
 add_executable(exchange exchange/sim/main.cpp)
@@ -56,6 +56,10 @@ enable_testing()
 add_executable(unit_tests
   tests/test_main.cpp
   tests/test_spsc_ring.cpp
+  tests/test_seqlock.cpp
+  tests/test_string_key_map.cpp
+  tests/test_feed_handler.cpp
+  tests/test_sor.cpp
   tests/test_hash_map.cpp
   tests/test_level_bitset.cpp
   tests/test_histogram.cpp

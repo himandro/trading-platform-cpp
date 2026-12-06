@@ -118,3 +118,34 @@ TEST_CASE("exchange: books rebuilt from the UDP feed equal the exchange's books"
         CHECK(feed.incremental[spec.security_id] == engine);
     }
 }
+
+TEST_CASE("exchange: GET /stats serves the console's JSON (rates, resting orders, engine latency)") {
+    ExchangeConfig cfg;
+    cfg.fix_port = 0;
+    cfg.market_data = std::nullopt;
+    cfg.bot_actions_per_second = 2000;
+    cfg.stats_port = std::uint16_t{0};
+    auto ex = std::make_unique<Exchange>(cfg);
+    CHECK(ex->stats_port() != 0);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(2300); // > 2 report cycles
+    while (std::chrono::steady_clock::now() < end) ex->do_work();
+
+    auto conn = net::TcpConnection::connect("127.0.0.1", ex->stats_port());
+    const std::string req = "GET /stats HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    CHECK(conn.write_all(req.data(), static_cast<int>(req.size())));
+    std::string resp;
+    char buf[4096];
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline) {
+        const int n = conn.read(buf, sizeof buf);
+        if (n < 0) break; // the server closes after the response
+        resp.append(buf, static_cast<std::size_t>(n));
+    }
+    CHECK(resp.rfind("HTTP/1.1 200 OK", 0) == 0);
+    CHECK(resp.find("\"session\":\"DISCONNECTED\"") != std::string::npos);
+    CHECK(resp.find("\"botRate\":2000") != std::string::npos);
+    CHECK(resp.find("\"resting\":{\"INFY\":") != std::string::npos);
+    CHECK(resp.find("\"restingTotal\":") != std::string::npos);
+    CHECK(resp.find("\"engineLatencyMicros\":{\"lastSecond\":{\"count\":0}") != std::string::npos); // no FIX orders
+    CHECK(resp.find("\"botActionsPerSec\":0,") == std::string::npos); // the bot was busy
+}
