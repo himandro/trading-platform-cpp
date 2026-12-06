@@ -1,0 +1,84 @@
+# Design
+
+The goal is code a reader can follow in one sitting, built only from ideas that matter for latency. Every
+component follows the same rules:
+
+1. **One thread owns each piece of state.** Threads share data only by passing messages through lock-free
+   single-producer/single-consumer rings. No locks anywhere.
+2. **Nothing is allocated after start-up** on the hot path: pools and tables are sized up front.
+3. **Flat arrays and indices instead of pointers and nodes**, so the CPU cache works for us.
+4. **Calls resolved at compile time** (templates) instead of virtual functions on the hot path.
+
+---
+
+## 1. SpscRing: passing messages between threads (`common/include/tp/spsc_ring.hpp`)
+
+```
+ slots:  [ 0 ][ 1 ][ 2 ][ 3 ][ 4 ][ 5 ][ 6 ][ 7 ]          N = 8 (a power of two: index = counter & 7)
+                 ▲ head = 1 (consumer)      ▲ tail = 6 (producer)
+```
+- `tail_` (written only by the producer) and `head_` (written only by the consumer) only grow.
+  Empty when equal; full when `tail - head == N`.
+- **Producer**: copy the item into `slots[tail & (N-1)]`, then store `tail + 1` with **release** order.
+  **Consumer**: load `tail` with **acquire** order; if it moved, the item is fully visible. Release/acquire is the
+  only synchronisation needed: no locks, no read-modify-write instructions.
+- `tail_` and `head_` are on **different cache lines** (`alignas(64)`). Otherwise every write by one thread would
+  invalidate the other thread's copy of the line ("false sharing").
+- Each side keeps a **cached copy** of the other side's counter and re-reads the real one only when the ring looks
+  full or empty, so most operations touch only the thread's own cache lines.
+
+Compared with `std::mutex` + `std::deque` and with `condition_variable` (a sleeping consumer):
+see `bench_handoff` and [PERFORMANCE.md](PERFORMANCE.md).
+
+## 2. The order book (`exchange/engine/include/tp/engine/order_book.hpp`)
+
+```
+   bids (array indexed by price - min_price)          asks
+   ┌─────┬──────────────────────────────┐            ┌─────┬───────────────┐
+   │ 101 │ qty 15, count 2, head→o7→o9  │ ← best     │ 103 │ qty 4 → o2    │ ← best
+   │ 100 │ (empty)                      │            │ 104 │ qty 20 → o5→o1│
+   │  99 │ qty 8 → o3                   │            │ ... │               │
+   └─────┴──────────────────────────────┘            └─────┴───────────────┘
+   orders: [o0][o1][o2]...[oN]   one pre-allocated array; links are 32-bit indices
+   id → index: open-addressing hash map
+   non-empty levels: two-level bitset (finds the next best price after a level empties)
+```
+
+| Structure | Why |
+|---|---|
+| **Price ladder**: one array per side, indexed by `price - min_price`, holding the level's total quantity, order count and FIFO head/tail | Any price level in O(1), no tree, no hashing |
+| **Order pool**: `std::vector<Order>` sized up front; a free list threaded through `Order::next` | No `new`/`delete` per order; 32-byte orders packed together |
+| **Intrusive doubly linked FIFO per level** (prev/next indices inside `Order`) | Price-time priority; append and cancel in O(1) |
+| **IdIndexMap**: order id → pool index, open addressing + linear probing, backward-shift delete | One multiply + usually one cache miss; no per-entry allocation (unlike `std::unordered_map`) |
+| **LevelBitset**: one bit per level plus a summary bit per 64-bit word | After the best level empties, the next one is found by scanning a word or two with `countr_zero`, not by walking the ladder |
+| **Listener as a template parameter** (`OrderBook<Listener>`) | Event callbacks are inlined; no virtual call per trade |
+
+**Matching** (`match()`): while the incoming order's limit crosses the best opposite level, fill against that
+level's FIFO from the front; fully filled makers go back to the pool; one `on_level_changed` per level touched.
+Trades execute at the **maker's** price. Event order is the same as the Java engine:
+`accepted` → per level: `trade`s, then that level's `level_changed` → the order's own level if it rests, or
+`cancelled (UNFILLED)` for a MARKET/IOC remainder.
+
+**Correctness**: `test_order_book_random.cpp` runs 40 × 3,000 random operations (all order types, cancels, amends,
+duplicate ids) against `ReferenceBook`, a deliberately naive book on `std::map` + `std::deque`. After every
+operation both must have emitted identical events and hold identical levels, and a book rebuilt only from
+`on_level_changed` events must match too.
+
+## 3. Measuring
+
+- `tp::rdtsc()` reads the CPU's time-stamp counter (a few ns, sub-ns resolution; `TscClock` converts to ns).
+  `std::chrono::steady_clock` ticks only every ~100 ns on Windows: too coarse for single operations.
+- `LatencyHistogram`: log-linear buckets (like HdrHistogram), ≤1.6% error at any magnitude, constant memory,
+  no allocation while recording.
+- `bench_engine` uses an exact copy of `java.util.Random`, so it replays **the same 10M-operation stream** as the
+  Java `OrderBookBenchmark`: identical work, comparable numbers, and matching trade/cancel counts double as a
+  cross-check that the two engines behave the same.
+
+## 4. Build settings for speed
+
+| Setting | Effect |
+|---|---|
+| `/O2 /Ob3` (MSVC), `-O3` (GCC/Clang) | full optimisation, aggressive inlining |
+| `/GL` + `/LTCG`, `-flto` | link-time optimisation across files |
+| `/arch:AVX2`, `-march=native` | use the CPU's full instruction set (`countr_zero` becomes one instruction) |
+| exceptions only off the hot path | constructors may throw; matching never does |
