@@ -85,9 +85,40 @@ microseconds.
   matching the snapshots.
 - **Java broker's feed handler → C++ feed**: books go live (snapshot recovery) and `GET /quotes` shows C++ prices.
 
+## 5. Whole order path: all Java vs C++ broker and exchange
+
+Same REST API, same load: 1,000 warm-up + 3,000 IOC orders sent one after another with `wait=exchange`.
+**All Java**: REST gateway + Java broker (OMS, SOR, QuickFIX/J gateway) + Java exchange.
+**C++ core**: the same Java REST gateway (`RemoteBrokerApp`, connected over TCP) + C++ broker + C++ exchange.
+Every process uses the `yield` idle strategy (spinning would put more busy threads than cores on this 4-core
+laptop). The breakdown is the REST gateway's own measurement, from receiving the HTTP request to receiving the
+exchange's acknowledgement. Two runs each, microseconds.
+
+| | Total p50 | p90 | p99 | p99.9 | OMS | SOR | Gateway out | Gateway in | Exchange | TCP + FIX round trip |
+|---|---|---|---|---|---|---|---|---|---|---|
+| All Java, run 1 | 695 | 912 | 3,164 | 12,452 | 24.2 | 7.9 | 134.5 | 15.6 | 19.3 | 389.6 |
+| **C++ core**, run 1 | **430** | **559** | **1,075** | **3,121** | **7.0** | **0.1** | **95.6** | **3.3** | **11.1** | **48.2** |
+| All Java, run 2 | 704 | 910 | 1,813 | 4,334 | 24.9 | 6.4 | 135.8 | 16.3 | 18.5 | 394.2 |
+| **C++ core**, run 2 | **409** | **530** | **977** | 4,854 | **6.5** | **0.1** | **96.1** | **3.1** | **10.8** | **45.9** |
+
+Seen from the HTTP client (which adds the Java HTTP client and server): p50 2.12 ms → **1.68-1.73 ms**, throughput
+419-429 → **527-540 orders/s**. All 3,000 orders of every run had a complete latency breakdown.
+
+**Findings**
+- **The order's time inside the platform drops by 40%** (p50 ~700 → ~420 µs) and **p99 by 2-3×** (to ~1 ms).
+- **The biggest single gain is FIX: 390 → 47 µs for the round trip.** Both ends now use the small FIX engine
+  (fixed buffers, in-place parsing) instead of QuickFIX/J's message objects, validation and I/O framework.
+- **OMS 3.5× faster, SOR ~60× faster** (a function call instead of a cross-thread hop: OMS and SOR share a thread),
+  gateway inbound 5× faster.
+- **What's left** is mostly the HTTP edge (~50 µs in the REST gateway, plus ~1.3 ms in the HTTP client/server stack)
+  and the gateway's `send()` system call (~95 µs on Windows loopback, part of "gateway out"). Linux, or a binary
+  client protocol instead of HTTP, would be the next steps.
+
 ## Tests
 
-29 test cases (`ctest --test-dir build\release`): the earlier 19, plus FIX (timestamps, framing, checksum, decimals,
+32 test cases (`ctest --test-dir build\release`), including the broker: OMS validation, retries, risk limits and
+updates with every latency stamp, and the full path end to end (order entry over TCP → C++ broker → C++ exchange →
+back: accept, rest, fill, cancel, with stamps in time order). Before that, 29 test cases: the earlier 19, plus FIX (timestamps, framing, checksum, decimals,
 a full session handshake through in-memory pipes, bad CompID and garbage), market data (wire offsets, packet splitting,
 a book rebuilt from the incremental feed and from a chunked snapshot equal to the engine's), and the exchange end to
 end over real sockets (the same execution reports as the Java simulator's test; books rebuilt from the UDP feed equal

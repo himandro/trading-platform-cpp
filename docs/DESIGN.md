@@ -83,7 +83,26 @@ operation both must have emitted identical events and hold identical levels, and
 - **Sockets** (`tp/net/net.hpp`) are non-blocking: `read()` returns what has arrived and never waits; TCP uses
   `TCP_NODELAY`; multicast goes out on loopback with TTL 1.
 
-## 4. Measuring
+## 4. The broker (`broker/`)
+
+```
+ Java REST ─TCP/SBE─▶ OrderEntryServer ─▶ Oms ─▶ Sor ──SpscRing<ChildOrder>──▶ FixGateway ─FIX/TCP─▶ exchange
+ gateway   ◀──────── OrderUpdate ─────── Oms ◀──────SpscRing<GatewayEvent>─── FixGateway ◀─────────
+           └────────────── core thread ──────────┘                            └ gateway thread ┘
+```
+- **Two threads, two rings.** The core thread does order entry, OMS and SOR; the gateway thread speaks FIX. They share
+  nothing but two `SpscRing`s of plain structs (`ChildOrder`, `GatewayEvent`): inside one process there's no need for
+  an encoding.
+- **Order entry speaks the Java broker's SBE messages** (`NewOrderRequest`, `CancelOrderRequest` in;
+  `RequestAccepted`, `RequestRejected`, `OrderUpdate` out), length-prefixed on TCP. The Java side is the unchanged
+  REST gateway plus `TcpOmsBridge` (`RemoteBrokerApp`), which moves the same bytes between its rings and the socket.
+- **OMS**: validation, idempotent retries by (account, clientOrderId), risk (max quantity, max notional, orders per
+  second per account), order state, cancels (a cancel gets its own ClOrdID; reports map back to the order).
+- **Latency stamps**: every hop's timestamp travels in `OrderUpdate`, so the REST gateway's per-hop breakdown works
+  across the two processes (Java's `System.nanoTime` and C++'s `steady_clock` read the same OS clock). The gateway
+  sends an order's outbound stamps back with its first execution report, so they can never arrive late.
+
+## 5. Measuring
 
 - `tp::rdtsc()` reads the CPU's time-stamp counter (a few ns, sub-ns resolution; `TscClock` converts to ns).
   `std::chrono::steady_clock` ticks only every ~100 ns on Windows: too coarse for single operations.
@@ -93,7 +112,7 @@ operation both must have emitted identical events and hold identical levels, and
   Java `OrderBookBenchmark`: identical work, comparable numbers, and matching trade/cancel counts double as a
   cross-check that the two engines behave the same.
 
-## 5. Build settings for speed
+## 6. Build settings for speed
 
 | Setting | Effect |
 |---|---|

@@ -41,9 +41,15 @@ add_library(tp_exchange INTERFACE)
 target_include_directories(tp_exchange INTERFACE exchange/sim/include)
 target_link_libraries(tp_exchange INTERFACE tp_engine tp_md)
 
-# ---- the exchange
+add_library(tp_broker INTERFACE)
+target_include_directories(tp_broker INTERFACE broker/include)
+target_link_libraries(tp_broker INTERFACE tp_common)
+
+# ---- the exchange and the broker
 add_executable(exchange exchange/sim/main.cpp)
 target_link_libraries(exchange PRIVATE tp_exchange)
+add_executable(broker broker/app/main.cpp)
+target_link_libraries(broker PRIVATE tp_broker)
 
 # ---- tests (a tiny built-in test runner: no downloads, no framework to learn)
 enable_testing()
@@ -57,8 +63,9 @@ add_executable(unit_tests
   tests/test_order_book_random.cpp
   tests/test_fix.cpp
   tests/test_md.cpp
-  tests/test_exchange.cpp)
-target_link_libraries(unit_tests PRIVATE tp_exchange)
+  tests/test_exchange.cpp
+  tests/test_broker.cpp)
+target_link_libraries(unit_tests PRIVATE tp_exchange tp_broker)
 add_test(NAME unit_tests COMMAND unit_tests)
 
 # ---- benchmarks
