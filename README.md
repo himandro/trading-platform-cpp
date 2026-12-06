@@ -7,7 +7,7 @@ same wire formats (SBE, FIX 4.4), so the two can talk to each other and be compa
 | Phase | Contents | Status |
 |---|---|---|
 | **1. Core + matching engine** | lock-free SPSC ring buffer, id hash map, latency histogram, idle strategies; price-time order book (LIMIT, MARKET, IOC, FOK, POST_ONLY, cancel, modify) | ✅ built with MSVC, 19 tests pass; same results as the Java engine on 10M operations ([PERFORMANCE.md](docs/PERFORMANCE.md)) |
-| 2. Exchange | FIX 4.4 order entry over TCP, L2 market data over UDP (same SBE schema as Java), order-flow bot | planned |
+| **2. Exchange** | FIX 4.4 order entry over TCP, L2 market data over UDP (same SBE schema as Java), order-flow bot | ✅ 29 tests pass; the **Java broker (QuickFIX/J) trades on it** and the **Java feed monitor reads its feed** with 0 gaps |
 | 3. Broker | OMS → SOR → FIX gateway; orders come from the Java REST gateway over TCP (SBE frames) | planned |
 
 ## Build and test
@@ -20,7 +20,10 @@ ships with CMake and Ninja):
 scripts\build.cmd            :: release build + all tests
 build\release\bench_engine.exe
 build\release\bench_handoff.exe
+build\release\exchange.exe --idle backoff --bot-rate 1000   :: the exchange (same options as the Java one)
 ```
+The exchange is a drop-in replacement for the Java simulator: start it, then the Java broker
+(`gradlew :broker:app:run`) and console as usual.
 
 **Linux / WSL2** (GCC 11+ or Clang 14+):
 ```sh
@@ -33,7 +36,11 @@ No libraries are downloaded: tests use a 60-line built-in runner (`tests/test.hp
 ## Layout
 ```
 common/include/tp/     spsc_ring.hpp  hash_map.hpp  histogram.hpp  clock.hpp  idle.hpp  cpu.hpp
+common/include/tp/net/ net.hpp (non-blocking TCP/UDP for Windows and POSIX)
+common/include/tp/fix/ fix_session.hpp  fix_writer.hpp  fix_reader.hpp  fix_tags.hpp
 exchange/engine/include/tp/engine/   order_book.hpp  level_bitset.hpp  types.hpp
+exchange/md/include/tp/md/           md_messages.hpp (wire layout)  md_publisher.hpp  md_reader.hpp
+exchange/sim/                        exchange.hpp  order_flow_bot.hpp  instruments.hpp  main.cpp
 tests/                 unit tests, scenario tests, randomized test against a reference book
 bench/                 bench_engine (same workload as the Java benchmark), bench_handoff (ring vs mutex)
 docs/DESIGN.md         data structures, threading and the low-latency techniques, explained

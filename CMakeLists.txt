@@ -25,9 +25,25 @@ endif()
 add_library(tp_common INTERFACE)
 target_include_directories(tp_common INTERFACE common/include)
 
+if(WIN32)
+  target_link_libraries(tp_common INTERFACE ws2_32) # Winsock, for tp/net
+endif()
+
 add_library(tp_engine INTERFACE)
 target_include_directories(tp_engine INTERFACE exchange/engine/include)
 target_link_libraries(tp_engine INTERFACE tp_common)
+
+add_library(tp_md INTERFACE)
+target_include_directories(tp_md INTERFACE exchange/md/include)
+target_link_libraries(tp_md INTERFACE tp_common)
+
+add_library(tp_exchange INTERFACE)
+target_include_directories(tp_exchange INTERFACE exchange/sim/include)
+target_link_libraries(tp_exchange INTERFACE tp_engine tp_md)
+
+# ---- the exchange
+add_executable(exchange exchange/sim/main.cpp)
+target_link_libraries(exchange PRIVATE tp_exchange)
 
 # ---- tests (a tiny built-in test runner: no downloads, no framework to learn)
 enable_testing()
@@ -38,8 +54,11 @@ add_executable(unit_tests
   tests/test_level_bitset.cpp
   tests/test_histogram.cpp
   tests/test_order_book.cpp
-  tests/test_order_book_random.cpp)
-target_link_libraries(unit_tests PRIVATE tp_engine)
+  tests/test_order_book_random.cpp
+  tests/test_fix.cpp
+  tests/test_md.cpp
+  tests/test_exchange.cpp)
+target_link_libraries(unit_tests PRIVATE tp_exchange)
 add_test(NAME unit_tests COMMAND unit_tests)
 
 # ---- benchmarks

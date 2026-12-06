@@ -6,7 +6,12 @@
 
 #if defined(_MSC_VER)
 #include <intrin.h>
-#define NOMINMAX
+#ifndef NOMINMAX
+#define NOMINMAX            // keep windows.h from defining min/max macros
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN // and from pulling in the old winsock.h, which clashes with winsock2.h
+#endif
 #include <windows.h>
 #else
 #include <immintrin.h>

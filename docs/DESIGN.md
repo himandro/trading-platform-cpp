@@ -64,7 +64,26 @@ duplicate ids) against `ReferenceBook`, a deliberately naive book on `std::map` 
 operation both must have emitted identical events and hold identical levels, and a book rebuilt only from
 `on_level_changed` events must match too.
 
-## 3. Measuring
+## 3. The exchange (`exchange/sim`)
+
+```
+ FIX/TCP ─▶ FixSession ─▶ Exchange::on_app_message ─▶ OrderBook (per symbol) ─▶ BookEvents
+ (broker)   (framing,                                   │                         ├─▶ ExecutionReport (FIX)
+            checksum, seq)                              │                         └─▶ MarketDataPublisher ─▶ UDP
+ OrderFlowBot ──────────────────────────────────────────┘                             (one packet per order)
+```
+- **One thread does everything** (`Exchange::do_work()`): accept a connection, poll the FIX session, run the bot,
+  send snapshots and heartbeats. Nothing is shared, so nothing is locked.
+- **FixSession** is a port of the Java session (logon, heartbeats, test requests, sequence numbers, gap handling);
+  it's a template on the transport and the application, so the tests run two sessions through in-memory pipes.
+  `FixWriter` builds a message in a fixed buffer and writes `8=`, `9=` (body length) and `10=` (checksum) at the end;
+  `FixReader` indexes the fields in place without copying.
+- **Market data** is written field by field at the SBE schema's offsets (`md_messages.hpp`), byte-for-byte the same
+  as the Java feed, so the Java feed handler, monitor and console read it unchanged.
+- **Sockets** (`tp/net/net.hpp`) are non-blocking: `read()` returns what has arrived and never waits; TCP uses
+  `TCP_NODELAY`; multicast goes out on loopback with TTL 1.
+
+## 4. Measuring
 
 - `tp::rdtsc()` reads the CPU's time-stamp counter (a few ns, sub-ns resolution; `TscClock` converts to ns).
   `std::chrono::steady_clock` ticks only every ~100 ns on Windows: too coarse for single operations.
@@ -74,7 +93,7 @@ operation both must have emitted identical events and hold identical levels, and
   Java `OrderBookBenchmark`: identical work, comparable numbers, and matching trade/cancel counts double as a
   cross-check that the two engines behave the same.
 
-## 4. Build settings for speed
+## 5. Build settings for speed
 
 | Setting | Effect |
 |---|---|

@@ -53,8 +53,46 @@ Windows, so the Java percentiles are rounded to 100 ns).
 - For comparison, the Java benchmark measured Agrona's ring at 300-350 ns p50 on the same machine with a coarser timer;
   the C++ ring is a simpler design (fixed-size slots, no variable-length records), so it should be faster too.
 
+## 3. Exchange: C++ vs Java behind the same broker
+
+The unchanged Java broker (REST → OMS → SOR → QuickFIX/J gateway; spin, merged threads, no market data) sent
+1,000 warm-up + 3,000 IOC orders, one after another, first to the C++ exchange and then to the Java exchange (both
+spin, no bot, no feed). "Exchange" is the exchange's own time per order, which it reports in FIX tag 9001: from
+receiving the FIX message to sending the acknowledgement (FIX parsing, matching, execution report). Two runs each;
+microseconds.
+
+| | Exchange p50 | p90 | p99 | p99.9 | TCP + FIX round trip p50 | Broker total p50 |
+|---|---|---|---|---|---|---|
+| **C++ exchange**, run 1 | **11.9** | **15.4** | **35.7** | **92** | 365 | 641 |
+| Java exchange, run 1 | 18.7 | 26.4 | 94.5 | 351 | 400 | 705 |
+| **C++ exchange**, run 2 | **12.6** | **17.0** | **38.6** | **130** | 374 | 676 |
+| Java exchange, run 2 | 19.4 | 32.0 | 95.1 | 387 | 399 | 729 |
+
+**Findings**
+- **The C++ exchange is 1.6× faster at the median and about 2.5-3× faster in the tail** (p99, p99.9). The matching
+  engines alone are equally fast (section 1), so the gain comes from everything around them: FIX parsing and encoding
+  in fixed buffers, no garbage collector, no JIT.
+- **End to end, the order's total barely moves** (641-676 vs 705-729 µs): the exchange is now a few percent of the
+  path. Most of the time is in the Java broker's QuickFIX/J gateway, TCP and the HTTP edge, which is what phase 3
+  (the C++ broker) addresses.
+
+## 4. Interoperability with the Java platform
+
+- **Java broker → C++ exchange**: QuickFIX/J logs on (FIX 4.4, ResetSeqNumFlag, data-dictionary validation on) and
+  trades: a resting order acknowledged, an IOC filled against the bot's liquidity, a cancel confirmed, and a price-band
+  reject computed from the C++ feed's prices.
+- **Java feed monitor → C++ feed**: 5 seconds at ~665 incremental packets/s, **0 gaps, 0 malformed packets**, books
+  matching the snapshots.
+- **Java broker's feed handler → C++ feed**: books go live (snapshot recovery) and `GET /quotes` shows C++ prices.
+
 ## Tests
 
-19 test cases, all passing (`ctest --test-dir build\release`), including 5 million messages across two threads through
+29 test cases (`ctest --test-dir build\release`): the earlier 19, plus FIX (timestamps, framing, checksum, decimals,
+a full session handshake through in-memory pipes, bad CompID and garbage), market data (wire offsets, packet splitting,
+a book rebuilt from the incremental feed and from a chunked snapshot equal to the engine's), and the exchange end to
+end over real sockets (the same execution reports as the Java simulator's test; books rebuilt from the UDP feed equal
+to the exchange's, zero gaps).
+
+The earlier 19 test cases, all passing (`ctest --test-dir build\release`), including 5 million messages across two threads through
 the ring (no loss, reordering or tearing) and 40 × 3,000 random order-book operations checked event by event against a
 naive reference book.
